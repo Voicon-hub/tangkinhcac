@@ -199,6 +199,13 @@ body.immersive .rtop{transform:translateY(-110%)}body.immersive .rbot{transform:
 .cvscript{background:var(--soft);border-radius:12px;padding:10px 14px}
 .cvscript p{margin:4px 0 0;font-family:Literata,Georgia,serif;font-size:16.5px;line-height:1.7}
 
+/* tiết kiệm pin: bỏ nền mờ ảnh bìa (bộ lọc làm mờ tốn GPU khi cuộn) và hiệu ứng chuyển động */
+.saver .cover.full i{display:none}
+.saver .cover.full{background:var(--soft)}
+.saver .backdrop,.saver .sheet,.saver .impsum.done{animation:none}
+.saver *{transition-duration:0s!important;scroll-behavior:auto!important}
+.saver .spin{animation-duration:1.6s}
+
 </style>
 </head>
 <body>
@@ -1283,8 +1290,10 @@ const LS = {
   get(k, d) { try { const v = localStorage.getItem('tkc.' + k); return v ? JSON.parse(v) : d; } catch (e) { return d; } },
   set(k, v) { try { localStorage.setItem('tkc.' + k, JSON.stringify(v)); } catch (e) { /* bộ nhớ trình duyệt có thể bị chặn */ } },
 };
-const DEF = { gdClientId: '', gdApiKey: '', autoNight: 'off', nightTheme: 'night', nightFrom: 19, nightTo: 6, dim: 0, theme: 'paper', fontSize: 19, lineHeight: 1.75, font: 'serif', margin: 22, rate: 1.0, voice: '', piperStyle: 'natural', myVoices: [], readNumbers: true, stripSymbols: true, wakeLock: true, keepAlive: false, follow: true, pron: '', glossary: '', clean: { junkPages: true, junkLines: true, fixTitles: true, mergeParts: true }, hideAdult: true, pinHash: '', lockOnOpen: false, aiSummary: false, aiChapters: 3, autoScroll: 40, sort: 'opened' };
+const DEF = { gdClientId: '', gdApiKey: '', autoNight: 'off', nightTheme: 'night', nightFrom: 19, nightTo: 6, dim: 0, theme: 'paper', fontSize: 19, lineHeight: 1.75, font: 'serif', margin: 22, rate: 1.0, voice: '', piperStyle: 'natural', myVoices: [], readNumbers: true, stripSymbols: true, wakeLock: false, batterySaver: true, keepAlive: false, follow: true, pron: '', glossary: '', clean: { junkPages: true, junkLines: true, fixTitles: true, mergeParts: true }, hideAdult: true, pinHash: '', lockOnOpen: false, aiSummary: false, aiChapters: 3, autoScroll: 40, sort: 'opened' };
 const S = Object.assign({}, DEF, LS.get('settings', {}));
+/* bản cập nhật tiết kiệm pin: bật chế độ tiết kiệm, thôi giữ màn hình sáng khi nghe (một lần) */
+if (!S._battMig) { S._battMig = 1; S.batterySaver = true; S.wakeLock = false; try { LS.set('settings', S); } catch (e) { /* bỏ qua */ } }
 S.clean = Object.assign({}, DEF.clean, S.clean || {});
 const saveS = () => LS.set('settings', S);
 
@@ -1310,6 +1319,7 @@ let lastEff = '';
 setInterval(() => { if (effTheme() !== lastEff) applyLook(); }, 60000);
 function applyLook() {
   const th = effTheme(); lastEff = th;
+  document.documentElement.classList.toggle('saver', !!S.batterySaver);
   document.documentElement.dataset.theme = th === 'paper' ? '' : th;
   let dim = document.getElementById('dim');
   if (!dim) { dim = document.createElement('div'); dim.id = 'dim'; dim.setAttribute('aria-hidden', 'true'); document.body.appendChild(dim); }
@@ -1716,11 +1726,15 @@ const GD = {
 let wakeLock = null, keepAudio = null;
 async function holdWake(on) {
   try {
-    if (on && S.wakeLock && 'wakeLock' in navigator && !wakeLock) { wakeLock = await navigator.wakeLock.request('screen'); wakeLock.addEventListener('release', () => { wakeLock = null; }); }
+    if (on && S.wakeLock && !S.batterySaver && 'wakeLock' in navigator && !wakeLock) { wakeLock = await navigator.wakeLock.request('screen'); wakeLock.addEventListener('release', () => { wakeLock = null; }); }
     if (!on && wakeLock) { await wakeLock.release(); wakeLock = null; }
   } catch (e) { wakeLock = null; }
 }
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && TTS.playing) holdWake(true); });
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible') return;
+  if (TTS.playing) holdWake(true);
+  if (paintSentence.dirty) { try { paintSentence(); paintReaderChips(); } catch (e) { /* bỏ qua */ } }
+});
 function silentWav() {
   const sr = 8000, n = sr, b = new ArrayBuffer(44 + n * 2), v = new DataView(b);
   const w = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
@@ -1873,7 +1887,7 @@ const TTS = {
   hush() { try { speechSynthesis.cancel(); } catch (e) { /* bỏ qua */ } if (PIPER.player) PIPER.player.stop(); },
   pause() {
     if (this.cur && PIPER.player) this._resume = { seg: this.cur, time: PIPER.player.audio.currentTime, i: this.i, ch: this.ch, bookId: this.bookId, voice: S.voice };
-    this.cur = null;
+    this.cur = null; this.filler(false);
     this.playing = false; this.token++; clearTimeout(this.watchdog); this.hush(); holdWake(false); keepAlive(false); paintTTS(); this.save(true);
     try { navigator.mediaSession.playbackState = 'paused'; } catch (e) { /* bỏ qua */ }
   },
@@ -1888,11 +1902,14 @@ const TTS = {
     const u = new SpeechSynthesisUtterance(text);
     u.lang = 'vi-VN'; const v = this.voice(); if (v) u.voice = v; u.rate = S.rate; u.volume = this.fadeVol();
     const started = Date.now();
-    const advance = () => { if (tok !== this.token) return; clearTimeout(this.watchdog); this.i++; this.after(); this.speak(tok); };
+    let done = false; const advance = () => { if (tok !== this.token || done) return; done = true; clearTimeout(this.watchdog); this.i++; this.after(); this.speak(tok); };
     u.onend = () => { if (Date.now() - started < 40 && text.length > 20) { if (++this.fails >= 4) return this.fail(); } else this.fails = 0; advance(); };
     u.onerror = (e) => { if (e.error === 'interrupted' || e.error === 'canceled') return; if (++this.fails >= 4) return this.fail(); advance(); };
     clearTimeout(this.watchdog);
-    this.watchdog = setTimeout(() => { if (tok === this.token && this.playing && !speechSynthesis.speaking) advance(); }, 4000 + (text.length * 110) / S.rate);
+    const est = 4000 + (text.length * 110) / S.rate;
+    // Một số máy Android báo speaking=true mãi sau khi đọc xong → quá 3 lần thời lượng ước tính thì vẫn đi tiếp.
+    const wd = (n) => { this.watchdog = setTimeout(() => { if (tok !== this.token || !this.playing) return; if (!speechSynthesis.speaking || n >= 2) { if (n >= 2) speechSynthesis.cancel(); advance(); } else wd(n + 1); }, est); };
+    wd(0);
     speechSynthesis.speak(u);
   },
   fails: 0,
@@ -1934,16 +1951,30 @@ const TTS = {
       a.addEventListener('timeupdate', () => {
         const c = this.cur; if (!c || !this.playing || c.tok !== this.token) return;
         const t = a.currentTime + 0.08; let k = 0; while (k + 1 < c.marks.length && c.marks[k + 1] <= t) k++;
-        try { a.volume = this.fadeVol(); } catch (e) { /* iPhone không cho chỉnh */ }
+        if (this.sleep.mode === 'time' || a.volume !== 1) { try { a.volume = this.fadeVol(); } catch (e) { /* iPhone không cho chỉnh */ } }
         if (c.idx[k] !== this.i) { this.i = c.idx[k]; this.after(); paintSentence(); }
       });
-      a.addEventListener('ended', () => {
-        const c = this.cur; if (!c || !this.playing || c.tok !== this.token) return;
-        this.cur = null; this.i = c.to; this.after(); this.speakSeg(c.tok, c.next);
-      });
+      a.addEventListener('ended', () => this.segEnded());
+      /* phòng khi máy không báo "phát xong" (iPhone đôi khi bỏ sót): thấy đã tới cuối mà đứng yên thì tự sang đoạn sau */
+      setInterval(() => {
+        const c = this.cur; if (!c || !this.playing || c.tok !== this.token || a.paused || !a.duration) { this._wd = null; return; }
+        const t = a.currentTime;
+        if (t >= a.duration - 0.3 && this._wd && this._wd.url === c.url && Math.abs(this._wd.t - t) < 0.01) { if (++this._wd.n >= 2) { this._wd = null; this.segEnded(); } }
+        else this._wd = { url: c.url, t, n: 0 };
+      }, 500);
       a.addEventListener('error', () => { const c = this.cur; if (c && c.tok === this.token && this.playing) this.piperFail(c.tok, 'Không phát được âm thanh'); });
     }
     return a;
+  },
+  segEnded() {
+    const c = this.cur; if (!c || !this.playing || c.tok !== this.token) return;
+    this.cur = null; this.i = c.to; this.after(); this.speakSeg(c.tok, c.next);
+  },
+  /* trong lúc chờ dựng đoạn sau / mở chương mới: phát âm thanh lặng để iPhone không coi là đã dừng (khi khoá màn hình) */
+  filler(on) {
+    const pl = PIPER.player; if (!pl) return; const a = pl.audio;
+    if (on) { if (this.cur || this._filling) return; this._filling = true; this._silent = this._silent || silentWav(); a.loop = true; a.src = this._silent; a.play().catch(() => {}); }
+    else if (this._filling) { this._filling = false; a.loop = false; }
   },
   async speakSeg(tok, maxC) {
     if (tok !== this.token || !this.playing) return;
@@ -1953,9 +1984,10 @@ const TTS = {
     if (r && r.bookId === this.bookId && r.ch === this.ch && r.i === this.i && r.voice === S.voice) { seg = r.seg; at = r.time; }
     else {
       const slow = setTimeout(() => { if (tok === this.token && !this.cur) toast('Đang dựng giọng đọc…', 1500); }, 1200);
-      try { seg = await this.segGet(this.bookId, this.ch, this.list, this.i, maxC); }
+      const fill = setTimeout(() => { if (tok === this.token && this.playing && !this.cur) this.filler(true); }, 150);
+      try { seg = await this.segGet(this.bookId, this.ch, this.list, this.i, maxC); clearTimeout(fill); }
       catch (e) {
-        clearTimeout(slow); if (tok !== this.token || /cancelled/.test(e && e.message)) return;
+        clearTimeout(fill); clearTimeout(slow); if (tok !== this.token || /cancelled/.test(e && e.message)) return;
         /* một đoạn lỗi: bỏ qua đoạn đó và đọc tiếp; chỉ chuyển giọng khi lỗi liên tiếp nhiều lần */
         if ((this.segErr = (this.segErr || 0) + 1) <= 3) {
           const pl = this.planSeg(this.list, this.i, maxC); toast('Bỏ qua một đoạn không dựng được giọng, đọc tiếp…', 2500);
@@ -1969,13 +2001,14 @@ const TTS = {
     if (seg.empty) { this.i = seg.to; return this.speakSeg(tok, seg.next); }
     this.cur = Object.assign({}, seg, { tok });
     this.i = seg.idx[0] <= this.i && this.i < seg.to ? this.i : seg.idx[0]; paintSentence();
+    this.filler(false); a.loop = false;
     a.src = seg.url; a.playbackRate = S.rate; try { a.preservesPitch = true; } catch (e) { /* bỏ qua */ }
     if (at > 0) a.addEventListener('loadedmetadata', () => { try { a.currentTime = at; } catch (e) { /* bỏ qua */ } }, { once: true });
     try { await a.play(); } catch (e) { if (tok === this.token) return this.piperFail(tok, 'Trình duyệt chặn phát âm thanh, bấm phát lại'); }
     this.segErr = 0;
     const el = document.getElementById('piperProg'); if (el) el.textContent = '';
     /* dựng trước đoạn sau, hoặc đoạn đầu của chương sau */
-    this.prefetch(seg, 2);
+    this.prefetch(seg, S.batterySaver ? 1 : 2);
   },
   /* dựng trước n đoạn kế tiếp, nối sang chương sau khi hết chương */
   prefetch(seg, n) {
@@ -1986,7 +2019,7 @@ const TTS = {
   },
   async preNextChapter() {
     const b = books.get(this.bookId); const n = this.ch + 1; if (!b || n >= b.chapters.length) return;
-    try { const d = await loadChapter(this.bookId, n); if (d) this.segGet(this.bookId, n, buildTTSList(d), 0, SEG_FIRST).catch(() => {}); } catch (e) { /* bỏ qua */ }
+    try { const d = await loadChapter(this.bookId, n); if (d) { this._next = { bookId: this.bookId, ch: n, d }; this.segGet(this.bookId, n, buildTTSList(d), 0, SEG_FIRST).catch(() => {}); } } catch (e) { /* bỏ qua */ }
   },
   piperFail(tok, msg) {
     this.cur = null; PIPER.broken = msg || 'lỗi';
@@ -2014,8 +2047,21 @@ const TTS = {
       this.sleep.mode = 'off'; if (b && this.ch + 1 < b.chapters.length) await this.load(this.bookId, this.ch + 1); this.pause(); toast('Hẹn giờ ngủ: đã dừng ở cuối chương.'); return;
     }
     if (!b || this.ch + 1 >= b.chapters.length) { this.pause(); toast('Đã nghe hết truyện.'); return; }
-    await this.load(this.bookId, this.ch + 1);
-    if (tok !== this.token) return;
+    if (this.usePiper()) this.filler(true);
+    /* mở chương sau (dùng ngay bản đã đọc sẵn nếu có); chương hỏng thì bỏ qua, thử tối đa 5 chương */
+    let ok = false, n = this.ch + 1;
+    for (; n < b.chapters.length && n <= this.ch + 5; n++) {
+      const nx = this._next;
+      try {
+        if (nx && nx.bookId === this.bookId && nx.ch === n) { this.ch = n; this.data = nx.d; this.list = buildTTSList(nx.d); this.i = 0; ok = true; }
+        else ok = await this.load(this.bookId, n);
+      } catch (e) { ok = false; }
+      if (tok !== this.token) return;
+      if (ok && this.list.length) break;
+      ok = false;
+    }
+    this._next = null;
+    if (!ok) { this.filler(false); this.pause(); toast('Không mở được chương tiếp theo. Hãy mở chương đó trong mục lục rồi bấm nghe tiếp.', 6000); return; }
     if (PIPER.broken && PIPER.is(S.voice)) PIPER.broken = ''; /* sang chương mới: thử lại giọng đã chọn */
     this.save(true); this.media(); onTTSChapter(); this.speak(tok);
   },
@@ -2070,7 +2116,7 @@ function readerChipsHtml() {
     + `<button class="chip grow" data-rc="voice" aria-label="Giọng đọc: ${esc(vn)}">${I.voice}<span class="ell">${esc(vn)}</span></button>`;
 }
 function paintReaderChips() { const el = $('#rChips'); if (el) el.innerHTML = readerChipsHtml(); }
-setInterval(() => { if (TTS.sleep.mode === 'time') { paintReaderChips(); const b = $('#pSleep b'); if (b) b.textContent = sleepLabel(); } }, 20000);
+setInterval(() => { if (TTS.sleep.mode === 'time' && !document.hidden) { paintReaderChips(); const b = $('#pSleep b'); if (b) b.textContent = sleepLabel(); } }, 20000);
 function openRateSheet() {
   sheet('Tốc độ đọc', `<div class="rate-now"><button class="icon-btn" data-rd="-0.05" aria-label="Chậm hơn một chút">−</button><b id="rateNow">${fmtRate(S.rate)}</b><button class="icon-btn" data-rd="0.05" aria-label="Nhanh hơn một chút">+</button></div>
     <input type="range" id="rateRange" min="0.5" max="3" step="0.05" value="${S.rate}" aria-label="Tốc độ đọc" style="width:100%">
@@ -2108,12 +2154,15 @@ function paintTTS() {
   if (state.screen === 'reading') paintNowCard();
 }
 function paintSentence() {
+  /* tắt màn hình thì không vẽ lại, khi mở lại sẽ vẽ một lần */
+  if (document.hidden) { paintSentence.dirty = true; return; }
+  paintSentence.dirty = false;
   const it = TTS.list[TTS.i];
   if (state.screen === 'reader' && state.reader && state.reader.bookId === TTS.bookId && state.reader.ch === TTS.ch) {
     $$('.s.speaking').forEach((e) => e.classList.remove('speaking'));
     if (it && it.p >= 0 && (TTS.playing || TTS.data)) {
       const el = $(`p[data-p="${it.p}"] .s[data-s="${it.s}"]`);
-      if (el) { el.classList.add('speaking'); if (S.follow && TTS.playing) { const r = el.getBoundingClientRect(); if (r.top < 80 || r.bottom > innerHeight - 170) el.scrollIntoView({ block: 'center', behavior: 'smooth' }); } }
+      if (el) { el.classList.add('speaking'); if (S.follow && TTS.playing) { const r = el.getBoundingClientRect(); if (r.top < 80 || r.bottom > innerHeight - 170) el.scrollIntoView({ block: 'center', behavior: S.batterySaver ? 'auto' : 'smooth' }); } }
     }
   }
   if (state.screen === 'player') {
@@ -2742,7 +2791,8 @@ async function renderSettings() {
       ${sw('readNumbers', S.readNumbers, 'Đọc số thành chữ', '"Chương 1.204" đọc là "chương một nghìn hai trăm linh bốn"')}
       ${sw('stripSymbols', S.stripSymbols, 'Bỏ ký hiệu khi đọc', '【】, ★, dấu gạch dài…')}
       ${sw('follow', S.follow, 'Trang đọc chạy theo giọng đọc')}
-      ${sw('wakeLock', S.wakeLock, 'Giữ màn hình sáng khi đang nghe', 'Tắt nếu muốn màn hình tự tắt khi nghe bằng giọng Piper')}
+      ${sw('batterySaver', S.batterySaver, 'Tiết kiệm pin', 'Màn hình tự tắt khi nghe, không vẽ lại khi khóa máy, bỏ hiệu ứng chuyển động và nền mờ ảnh bìa, dựng giọng trước ít hơn')}
+      ${sw('wakeLock', S.wakeLock, 'Giữ màn hình sáng khi đang nghe', 'Tốn pin. Chỉ có tác dụng khi tắt Tiết kiệm pin')}
       ${sw('keepAlive', S.keepAlive, 'Thử giữ giọng của máy khi khóa màn hình', 'Thử nghiệm, iPhone vẫn có thể dừng. Giọng Piper không cần mục này')}
       <button class="li" id="testVoice" style="border:0;background:transparent;width:100%;text-align:left;color:var(--accent)">Nghe thử giọng</button></div>
       <p class="note">Chỉ dùng giọng miễn phí. Có 2 loại: giọng của máy (Cài đặt iPhone → Trợ năng → Nội dung được đọc → Giọng nói → Tiếng Việt) và 11 giọng Piper tải 1 lần rồi chạy ngay trên máy. <b>Nghe khi tắt màn hình:</b> dùng giọng Piper; app gộp nhiều câu thành đoạn âm thanh dài nên iPhone vẫn phát khi khóa máy, nút điều khiển hiện trên màn hình khóa.</p></section>
@@ -2794,6 +2844,7 @@ async function renderSettings() {
   </div>${navHtml('s')}`;
   const bindSw = (id, setter) => { const el = $('#' + id); if (el) el.onchange = (e) => { setter(e.target.checked); saveS(); }; };
   ['readNumbers', 'stripSymbols', 'follow', 'wakeLock', 'keepAlive', 'hideAdult', 'lockOnOpen'].forEach((k) => bindSw(k, (v) => { S[k] = v; }));
+  bindSw('batterySaver', (v) => { S.batterySaver = v; applyLook(); if (TTS.playing) holdWake(!v && S.wakeLock); });
   bindSw('aiSummary', (v) => { S.aiSummary = v; renderSettings(); });
   ['junkPages', 'junkLines', 'fixTitles', 'mergeParts'].forEach((k) => bindSw('c_' + k, (v) => { S.clean[k] = v; }));
   $('#rateSel').onchange = (e) => { S.rate = Number(e.target.value); saveS(); };
