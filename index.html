@@ -1892,9 +1892,16 @@ const TTS = {
     const r = this._resume, pl = PIPER.player;
     if (this._noFast) { this._noFast = false; return false; }
     if (!r || !pl || !this.usePiper() || r.voice !== S.voice || r.bookId !== this.bookId || r.ch !== this.ch || r.i !== this.i) return false;
-    const a = pl.audio; if (!a.src || a.src !== r.seg.url || a.ended) return false;
+    const a = pl.audio, held = this._held && !adopt;
+    if (!held && (!a.src || a.src !== r.seg.url || a.ended)) return false;
+    clearTimeout(this._holdT); clearTimeout(this._holdEnd); this._holdT = null; this._held = false;
     const tok = ++this.token; this._resume = null; this.playing = true; this._filling = false; a.loop = false;
     this.cur = Object.assign({}, r.seg, { tok });
+    if (held) {
+      /* đang giữ tiếng lặng: đổi ngay sang đoạn truyện và tua tới chỗ đã dừng */
+      a.src = r.seg.url;
+      a.addEventListener('loadedmetadata', () => { try { a.currentTime = r.time; } catch (e) { /* bỏ qua */ } }, { once: true });
+    }
     if (!adopt) {
       try { a.playbackRate = S.rate; } catch (e) { /* bỏ qua */ }
       const p = a.play();
@@ -1905,14 +1912,35 @@ const TTS = {
     this.prefetch(r.seg, 1);
     return true;
   },
-  hush() { try { speechSynthesis.cancel(); } catch (e) { /* bỏ qua */ } if (PIPER.player) PIPER.player.stop(); },
-  pause() {
+  hush() { try { speechSynthesis.cancel(); } catch (e) { /* bỏ qua */ } if (this._held || this._holdT) { clearTimeout(this._holdT); this._holdT = null; this._held = false; if (PIPER.player) { PIPER.player.audio.loop = false; } } if (PIPER.player) PIPER.player.stop(); },
+  /* soft: tạm dừng do người dùng (nút, màn hình khóa, tai nghe) → giữ một luồng tiếng lặng chạy ngầm.
+     iPhone "đóng băng" app thêm vào màn hình chính khi âm thanh dừng quá ~5 giây lúc khóa máy,
+     sau đó nút phát ở màn hình khóa không còn tác dụng; giữ tiếng lặng thì app không bị đóng băng.
+     delay: chờ bao lâu mới bật tiếng lặng (khi máy tự dừng, để iPhone kịp tự phát lại khi đeo tai nghe) */
+  pause(soft, delay) {
     if (this.cur && PIPER.player) this._resume = { seg: this.cur, time: PIPER.player.audio.currentTime, i: this.i, ch: this.ch, bookId: this.bookId, voice: S.voice };
     this.cur = null; this.filler(false);
     this.playing = false; this.token++; clearTimeout(this.watchdog); this.hush(); holdWake(false); keepAlive(false); paintTTS(); this.save(true);
+    if (soft && this.usePiper() && PIPER.player) {
+      const tok = this.token;
+      if (delay) this._holdT = setTimeout(() => { if (tok === this.token && !this.playing) this.hold(true); }, delay); else this.hold(true);
+    }
     try { navigator.mediaSession.playbackState = 'paused'; } catch (e) { /* bỏ qua */ }
   },
-  toggle() { this.playing ? this.pause() : this.play(); },
+  HOLD_MAX: 30 * 60000,
+  hold(on) {
+    const pl = PIPER.player; if (!pl) return; const a = pl.audio;
+    clearTimeout(this._holdT); clearTimeout(this._holdEnd);
+    if (on) {
+      this._silent = this._silent || silentWav();
+      this._held = true; a.loop = true; a.src = this._silent;
+      const p = a.play(); if (p && p.catch) p.catch(() => { this._held = false; });
+      /* dừng quá lâu thì thôi giữ cho đỡ tốn pin */
+      this._holdEnd = setTimeout(() => { if (this._held && !this.playing) this.hold(false); }, this.HOLD_MAX);
+      try { navigator.mediaSession.playbackState = 'paused'; } catch (e) { /* bỏ qua */ }
+    } else if (this._held) { this._held = false; a.loop = false; try { a.pause(); } catch (e) { /* bỏ qua */ } }
+  },
+  toggle() { this.playing ? this.pause(true) : this.play(); },
   speak(tok) {
     if (tok !== this.token || !this.playing) return;
     if (this.i >= this.list.length) { this.chapterEnd(tok); return; }
@@ -1981,7 +2009,7 @@ const TTS = {
       a.addEventListener('pause', () => {
         const c = this.cur; if (!c || !this.playing || c.tok !== this.token || !a.paused || a.ended || a.src !== c.url) return;
         if (a.duration && a.currentTime >= a.duration - 0.25) return;
-        this.pause();
+        this.pause(true, 2500);
       });
       /* máy tự phát lại (đeo lại tai nghe): khôi phục trạng thái đang nghe */
       a.addEventListener('play', () => { if (!this.playing && this._resume && a.src === this._resume.seg.url) this.resumeNow(true); });
@@ -2106,7 +2134,7 @@ const TTS = {
     const b = books.get(this.bookId); const w = b && works.get(b.workKey);
     try {
       navigator.mediaSession.metadata = new MediaMetadata({ title: this.data.title, artist: w ? w.title : '', album: 'Tàng Kinh Các', artwork: b && b.cover ? [{ src: b.cover, sizes: '180x250', type: 'image/jpeg' }] : [] });
-      navigator.mediaSession.setActionHandler('play', () => this.play()); navigator.mediaSession.setActionHandler('pause', () => this.pause());
+      navigator.mediaSession.setActionHandler('play', () => this.play()); navigator.mediaSession.setActionHandler('pause', () => { if (this._held) this.play(); else this.pause(true); });
       navigator.mediaSession.setActionHandler('nexttrack', () => this.chapter(1)); navigator.mediaSession.setActionHandler('previoustrack', () => this.chapter(-1));
       navigator.mediaSession.setActionHandler('seekforward', () => this.jump(1)); navigator.mediaSession.setActionHandler('seekbackward', () => this.jump(-1));
     } catch (e) { /* không hỗ trợ */ }
@@ -2476,7 +2504,7 @@ async function renderReader(bookId, ch, para) {
     await DB.put('works', w); toast('Đã đánh dấu đoạn này');
   };
   $('#listenHere').onclick = () => {
-    if (TTS.playing && TTS.bookId === bookId) { TTS.pause(); return; }
+    if (TTS.playing && TTS.bookId === bookId) { TTS.pause(true); return; }
     const pi = firstVisiblePara(); TTS.start(bookId, state.reader.ch, pi, 0);
   };
   $('#rRange').oninput = (e) => { const art = $('#art'); scrollTo(0, (art.scrollHeight - innerHeight) * (e.target.value / 1000)); };
