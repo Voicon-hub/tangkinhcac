@@ -1879,10 +1879,31 @@ const TTS = {
   play() {
     if (!this.list.length) return;
     this.unlock();
+    /* nghe tiếp đúng chỗ vừa tạm dừng: gọi phát ngay trong thao tác (nút trên màn hình khóa, tai nghe)
+       vì iPhone chỉ cho phát lại khi lệnh phát được gọi tức thì, không qua chờ đợi hay đổi file âm thanh */
+    if (this.resumeNow()) return;
     this.playing = true; const tok = ++this.token; this.hush(); if (this.usePiper()) PIPER.bump();
-    this.cur = null; holdWake(true); keepAlive(!this.usePiper()); this.media(); paintTTS();
+    this.cur = null; if (this.usePiper() && PIPER.player) this.filler(true); /* phát ngay tiếng lặng trong thao tác để iPhone giữ quyền phát */ holdWake(true); keepAlive(!this.usePiper()); this.media(); paintTTS();
     try { navigator.mediaSession.playbackState = 'playing'; } catch (e) { /* bỏ qua */ }
     setTimeout(() => this.speak(tok), 80);
+  },
+  /* phát tiếp đoạn âm thanh còn nạp sẵn trong máy phát; trả về true nếu làm được */
+  resumeNow(adopt) {
+    const r = this._resume, pl = PIPER.player;
+    if (this._noFast) { this._noFast = false; return false; }
+    if (!r || !pl || !this.usePiper() || r.voice !== S.voice || r.bookId !== this.bookId || r.ch !== this.ch || r.i !== this.i) return false;
+    const a = pl.audio; if (!a.src || a.src !== r.seg.url || a.ended) return false;
+    const tok = ++this.token; this._resume = null; this.playing = true; this._filling = false; a.loop = false;
+    this.cur = Object.assign({}, r.seg, { tok });
+    if (!adopt) {
+      try { a.playbackRate = S.rate; } catch (e) { /* bỏ qua */ }
+      const p = a.play();
+      if (p && p.catch) p.catch(() => { if (tok !== this.token) return; this.cur = null; this._resume = r; this.playing = false; this._noFast = true; this.play(); });
+    }
+    holdWake(true); this.media(); paintTTS(); paintSentence();
+    try { navigator.mediaSession.playbackState = 'playing'; } catch (e) { /* bỏ qua */ }
+    this.prefetch(r.seg, 1);
+    return true;
   },
   hush() { try { speechSynthesis.cancel(); } catch (e) { /* bỏ qua */ } if (PIPER.player) PIPER.player.stop(); },
   pause() {
@@ -1955,6 +1976,15 @@ const TTS = {
         if (c.idx[k] !== this.i) { this.i = c.idx[k]; this.after(); paintSentence(); }
       });
       a.addEventListener('ended', () => this.segEnded());
+      /* máy tự dừng âm thanh (tháo tai nghe AirPods, cuộc gọi, ứng dụng khác phát nhạc): ghi nhận là tạm dừng,
+         giữ nguyên đoạn đang phát để bấm phát / đeo lại tai nghe là nghe tiếp đúng chỗ */
+      a.addEventListener('pause', () => {
+        const c = this.cur; if (!c || !this.playing || c.tok !== this.token || !a.paused || a.ended || a.src !== c.url) return;
+        if (a.duration && a.currentTime >= a.duration - 0.25) return;
+        this.pause();
+      });
+      /* máy tự phát lại (đeo lại tai nghe): khôi phục trạng thái đang nghe */
+      a.addEventListener('play', () => { if (!this.playing && this._resume && a.src === this._resume.seg.url) this.resumeNow(true); });
       /* phòng khi máy không báo "phát xong" (iPhone đôi khi bỏ sót): thấy đã tới cuối mà đứng yên thì tự sang đoạn sau */
       setInterval(() => {
         const c = this.cur; if (!c || !this.playing || c.tok !== this.token || a.paused || !a.duration) { this._wd = null; return; }
